@@ -14,6 +14,8 @@ namespace TPUart
         size_t _transmitPos;
         unsigned char _transmitOffset; // NCN5130 keeps the data-index offset until it is changed (DS p.42)
         volatile unsigned long _time;
+        unsigned long _preTransmitBlockedSince = 0;
+        bool _preTransmitBlocked = false;
         unsigned long _maxQueueSize;
         volatile TxState _state; // written by finalize() (RX path), read by the main-loop TX path -> matches Receiver::_state
         Frame *_frame = nullptr;

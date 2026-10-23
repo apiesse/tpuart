@@ -5,7 +5,7 @@
 namespace TPUart
 {
     const size_t MAX_QUEUE_SIZE = 50;
-    const unsigned short MAX_WAIT_TIME = 60000;
+    const unsigned long MAX_WAIT_TIME = 60000;
 
     /**
      * @brief Constructs a new Transmitter object.
@@ -132,25 +132,53 @@ namespace TPUart
         }
 
         asm volatile("" ::: "memory");
+        resetWatchdogTimer();
         _state = TX_TRANSMIT;
         _dll.txUnlock();
     }
 
     /**
-     * @brief Processes the expiration of a waiting response.
+     * @brief Bounds queued, in-progress and unconfirmed transmissions.
      *
-     * This function checks if the transmitter is awaiting a response and if the
-     * waiting time has exceeded a specified timeout (60 seconds). If the response
-     * wait time has expired, reset the BCU.
+     * A missing local confirmation or a stalled transfer resets the BCU after
+     * 60 seconds. A frame held before TX by an invalid receiver gets the same
+     * failure callback rather than remaining queued indefinitely.
      */
     void Transmitter::processWatchdog()
     {
-        if (_state != TX_AWAIT) return;
-        // _last could be updated in parallel, so it must be temporarily stored
-        const uint32_t time = _time;
-        if (millis() - time < 60000) return;
+        if (_state == TX_IDLE)
+        {
+            // An invalid RX stream blocks processQueue() before TX starts. The
+            // normal TX_AWAIT watchdog cannot fire in that state, so fail the
+            // queued frame and reset the BCU after the same bounded interval.
+            _dll.txLock(true);
+            const bool blocked = _dll._receiver._invalid && !_queue.empty();
+            _dll.txUnlock();
+            if (!blocked)
+            {
+                _preTransmitBlocked = false;
+                return;
+            }
+            if (!_preTransmitBlocked)
+            {
+                _preTransmitBlockedSince = millis();
+                _preTransmitBlocked = true;
+                return;
+            }
+            if (millis() - _preTransmitBlockedSince < MAX_WAIT_TIME) return;
+            _dll.printError("Watchdog: queued frame blocked before transmit.");
+            _dll.reset();
+            return;
+        }
+        _preTransmitBlocked = false;
+        if (_state != TX_AWAIT && _state != TX_TRANSMIT) return;
+        // _time could be updated in parallel, so it must be temporarily stored
+        const unsigned long time = _time;
+        if (millis() - time < MAX_WAIT_TIME) return;
 
-        _dll.printError("Watchdog: Transmitter did not get confirm.");
+        _dll.printError(_state == TX_AWAIT
+            ? "Watchdog: Transmitter did not get confirm."
+            : "Watchdog: Transmitter did not finish frame.");
         _dll.reset();
     }
 
@@ -292,6 +320,7 @@ namespace TPUart
         }
 
         _state = TX_IDLE;
+        _preTransmitBlocked = false;
         resetWatchdogTimer();
         _dll.txUnlock();
     }

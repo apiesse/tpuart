@@ -45,6 +45,64 @@ static TPUart::Frame *frame()
     return new TPUart::Frame(bytes, (unsigned short)sizeof(bytes));
 }
 
+static void checkBlockedBeforeTransmit()
+{
+    Uart uart;
+    TPUart::DataLinkLayer dll;
+    std::vector<bool> results;
+    dll.registerTransmitResult([&](TPUart::Frame &, bool success) { results.push_back(success); });
+    dll.begin(TPUart::BCU_TPUART2, &uart);
+    dll.process();
+    auto &tx = dll.getTransmitter();
+
+    // A persistent RX-invalid state must not leave a queued GO without any
+    // result. It can occur after UART overflow while the bus is otherwise quiet.
+    dll.getReceiver()._invalid = true;
+    assert(dll.pushTransmitQueue(frame()));
+    dll.process();
+    assert(results.empty() && tx.queueSize() == 1);
+    now += 1000;
+    dll.process();
+    assert(results.empty());
+    now += 60001;
+    dll.process();
+    assert(results.size() == 1 && !results[0]);
+    assert(tx.queueSize() == 0 && !dll.getReceiver()._invalid);
+
+    // Recovery before the deadline preserves the frame and its normal result.
+    dll.getReceiver()._invalid = true;
+    assert(dll.pushTransmitQueue(frame()));
+    dll.process();
+    now += 1000;
+    dll.getReceiver()._invalid = false;
+    dll.process();
+    assert(tx.awaitResponse() && results.size() == 1);
+    uart.rx.push_back(0x8b);
+    dll.process();
+    assert(results.size() == 2 && results[1]);
+    dll.end(false);
+}
+
+static void checkStalledTransmit()
+{
+    Uart uart;
+    TPUart::DataLinkLayer dll;
+    std::vector<bool> results;
+    dll.registerTransmitResult([&](TPUart::Frame &, bool success) { results.push_back(success); });
+    dll.begin(TPUart::BCU_TPUART2, &uart);
+    dll.process();
+    auto &tx = dll.getTransmitter();
+    assert(dll.pushTransmitQueue(frame()));
+    tx.processQueue();
+    assert(tx.isTransmitting());
+    // The old watchdog covered only TX_AWAIT, not a frame stuck mid-transfer.
+    now += 60001;
+    tx.processWatchdog();
+    tx.processResults();
+    assert(results.size() == 1 && !results[0]);
+    dll.end(false);
+}
+
 static void checkAddressProgramming()
 {
     for (const auto type : {TPUart::BCU_NCN5120, TPUart::BCU_TPUART2})
@@ -75,6 +133,8 @@ static void checkAddressProgramming()
 int main()
 {
     checkAddressProgramming();
+    checkBlockedBeforeTransmit();
+    checkStalledTransmit();
     Uart uart;
     TPUart::DataLinkLayer dll;
     std::vector<bool> results;
