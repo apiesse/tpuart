@@ -44,6 +44,13 @@ namespace TPUart
         char _repetitions = 0b00110011; // 0-3 Nack (Default 3) // 5-7 Busy (Default 3)
         uint16_t _ownAddress = 0;
         volatile bool _uReset = false;
+        bool _resetRequested = false;  // the next U_RESET_IND answers the host
+        unsigned long _resetRequestedAt = 0;
+        bool _reconfigure = false;     // the receiver recovered: U_RESET_IND may have been lost
+        uint8_t _unansweredRecoveries = 0;
+        bool _invalidSeen = false;
+        unsigned long _invalidSince = 0;
+        unsigned int _baudrate = 19200;
         volatile char _uState = 0;
         volatile bool _modeAutoAcknowlage = false;
         volatile bool _modeExtendedCRC = false;
@@ -113,6 +120,10 @@ namespace TPUart
         void receivedState(char state);
         void receivedReset();
         void processWatchdog();
+        void receiverRecovered();
+        void processReconfigure();
+        void resetBcu(bool keepReceived);
+        bool awaitsReset() const;
 
       public:
         DataLinkLayer();
@@ -120,6 +131,9 @@ namespace TPUart
         void begin(BcuType bcuType, Interface::Abstract *Interface);
         void end(bool deleteUart = true);
         void reset();
+        // After a pause without process(), e.g. a bus power loss: like reset(), but the
+        // telegrams received meanwhile are still delivered by the next process().
+        void restart();
         void process();
 
         void registerMessage(std::function<void(const char *, bool)> callback);

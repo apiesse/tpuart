@@ -39,12 +39,17 @@ namespace TPUart
         void processTimeout();
         void processCompleteFrame(bool acknowledge = false);
         void processSearchBufferTimeout();
+        void processSilence();
+        void markInvalid();
+        void markValid();
+        bool acknowledgeUseful(Frame &frame);
 
         bool sufficientlyBytes();
         bool pushSearchBuffer(const char value);
         void processControlBytes();
 
       public:
+        // Byte synchronization is lost: control bytes cannot be told from telegram data.
         volatile bool _invalid = false;
         bool test = false;
         Receiver(DataLinkLayer &dll);

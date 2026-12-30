@@ -6,6 +6,12 @@
 #define TPUART_RX_TIMEOUT 5
 #endif
 
+// Bytes of one telegram are 1.35 ms apart on TP1. A line silent for longer than this
+// is between services, so the next byte is the first of one whatever came before.
+#ifndef TPUART_RX_RESYNC_SILENCE
+#define TPUART_RX_RESYNC_SILENCE 10
+#endif
+
 namespace TPUart
 {
     Receiver::Receiver(DataLinkLayer &dll) : _dll(dll)
@@ -15,6 +21,69 @@ namespace TPUart
     void Receiver::process()
     {
         processTimeout();
+        processSilence();
+    }
+
+    void Receiver::markInvalid()
+    {
+        if (_invalid) return;
+        _invalid = true;
+        _dll._statistics.incrementInvalidEvents();
+    }
+
+    void Receiver::markValid()
+    {
+        if (!_invalid) return;
+        _invalid = false;
+        _dll._statistics.incrementRecoveries();
+        _dll.receiverRecovered();
+    }
+
+    /*
+     * Without this a truncated telegram blocks the receiver until some other device sends
+     * a valid one: on a quiet bus never, because the state request stops as well.
+     * Only here the silence is proven: the buffer is empty now and was read that long ago.
+     * A gap between two reads proves nothing, the bytes may have waited in the buffer.
+     */
+    void Receiver::processSilence()
+    {
+        if (!_invalid && _searchBuffer.empty()) return;
+        if (millis() - _lastReceivedTime < TPUART_RX_RESYNC_SILENCE) return;
+        if (_dll._interface->available()) return;
+
+        _dll.rxLock(true);
+        // Repeat the checks under the lock
+        if (millis() - _lastReceivedTime >= TPUART_RX_RESYNC_SILENCE && !_dll._interface->available())
+        {
+            // No more bytes will complete what is in the buffer. A telegram that only
+            // waits for its confirmation is still delivered.
+            while (!_searchBuffer.empty())
+            {
+                const size_t position = _searchBuffer.position();
+                _searchBuffer.timeout(position);
+                processSearchBuffer();
+                if (_searchBuffer.position() >= position) processSearchBufferInvalid(5);
+            }
+            _state = RX_IDLE;
+            _awaitBytes = 1;
+            markValid();
+        }
+        _dll.rxUnlock();
+    }
+
+    /*
+     * The BCU puts the acknowledge on the bus right after the telegram, so it must have it
+     * by then: 4-5 ms from the address of a short telegram. Bytes received after the address
+     * tell how late this is. With the checksum already here it is too late: the acknowledge
+     * slot starts 15 bit times (1.56 ms) after the telegram, of which the two UART transfers
+     * take 1.15 ms. A late acknowledge could answer the next telegram instead.
+     */
+    bool Receiver::acknowledgeUseful(Frame &frame)
+    {
+        // The bytes before the marker were followed by a gap: that telegram is gone.
+        if (_searchBuffer.timeout()) return false;
+        if (_searchBuffer.position() < frame.awaitSize()) return true; // nothing pending, see caller
+        return _searchBuffer.position() + _dll._interface->pending() < frame.size();
     }
 
     /*
@@ -72,7 +141,7 @@ namespace TPUart
         if (!_dll.rxLock()) return false;
         if (_dll._interface->overflow())
         {
-            _invalid = true;
+            markInvalid();
             _dll._rxInterfaceOverflow = true;
             _dll._statistics.incrementRxUartOverflow();
         }
@@ -152,7 +221,7 @@ namespace TPUart
             {
                 if (_searchBuffer.empty())
                 {
-                    _invalid = false;
+                    markValid();
                 }
             }
         }
@@ -201,7 +270,7 @@ namespace TPUart
 
         _searchBuffer.frame().resetFlags();
         _state = RX_IDLE;
-        _invalid = true;
+        markInvalid();
         _awaitBytes = 1;
     }
 
@@ -232,7 +301,14 @@ namespace TPUart
             if (!_dll.isMonitoring())
             {
                 AcknowledgeType acknowledge = frame.isTransmitted() ? ACK_None : _dll.checkAcknowledge(frame.destination(), frame.isGroupAddress());
-                if (acknowledge != ACK_None)
+                // The length of an extended telegram follows the address. Wait for it only
+                // if it is already here: then it costs nothing and shows how late this is.
+                if (acknowledge != ACK_None && _searchBuffer.position() < frame.awaitSize() && _dll._interface->pending())
+                {
+                    _awaitBytes = frame.awaitSize();
+                    return;
+                }
+                if (acknowledge != ACK_None && acknowledgeUseful(frame))
                 {
                     _dll.getTransmitter().sendAcknowledge(acknowledge);
                     frame.setAcknowledge(acknowledge);
@@ -394,7 +470,7 @@ namespace TPUart
             _discardedBytes.push(value);
             _dll._statistics.incrementRxDiscardedBytes();
             // _dll.printMessage("IVB2: %02X", value);
-            _invalid = true;
+            markInvalid();
         }
 
         // if (!_invalid) _dll._statistics.incrementRxControlBytes(count);

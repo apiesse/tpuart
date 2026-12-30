@@ -1,6 +1,7 @@
 #if defined(ESP_PLATFORM) && !defined(ARDUINO)
 #include "TPUart/Interface/EspIdf.h"
 
+#include "esp_intr_alloc.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -17,6 +18,12 @@ static const char* TAG = "tpuart_espidf";
 
 #ifndef TPUART_ESPIDF_EVENT_QUEUE_SIZE
 #define TPUART_ESPIDF_EVENT_QUEUE_SIZE 64
+#endif
+
+#if CONFIG_UART_ISR_IN_IRAM
+#define TPUART_ESPIDF_INTR_FLAGS ESP_INTR_FLAG_IRAM
+#else
+#define TPUART_ESPIDF_INTR_FLAGS 0
 #endif
 
 namespace TPUart
@@ -60,7 +67,7 @@ namespace TPUart
                                                 TPUART_ESPIDF_TX_BUFFER_SIZE,
                                                 TPUART_ESPIDF_EVENT_QUEUE_SIZE,
                                                 &_event_queue,
-                                                0);
+                                                TPUART_ESPIDF_INTR_FLAGS);
             if (err != ESP_OK)
             {
                 ESP_LOGE(TAG, "uart_driver_install(%d) failed: %s", (int)_uart_num, esp_err_to_name(err));
@@ -74,8 +81,8 @@ namespace TPUart
             // hardware FIFO for a gap in the TP frame. IDF's defaults (120 bytes,
             // 10 UART symbols) can expose a long frame in two batches separated
             // by more than the receiver's 5 ms timeout at 19200 baud. Deliver
-            // each byte to the driver's ring buffer as it arrives. The event
-            // queue allows for a 20 ms poll plus a transmit slice at TP1 speed.
+            // each byte to the driver's ring buffer as it arrives. One event per
+            // byte fills the queue long before the buffer: see drainEvents().
             if (err == ESP_OK)
                 err = uart_set_rx_full_threshold(_uart_num, 1);
             if (err == ESP_OK)
@@ -112,11 +119,7 @@ namespace TPUart
             if (!_installed || _event_queue == nullptr)
                 return;
 
-            // A full event queue means the ISR may already have dropped the
-            // notification that tells us which bytes are no longer reliable.
-            // Conservatively invalidate the current stream before draining it.
-            if (uxQueueSpacesAvailable(_event_queue) == 0)
-                _overflow = true;
+            const bool saturated = uxQueueSpacesAvailable(_event_queue) == 0;
 
             uart_event_t event = {};
             while (xQueueReceive(_event_queue, &event, 0) == pdTRUE)
@@ -126,20 +129,45 @@ namespace TPUart
                 if (event.type == UART_FIFO_OVF || event.type == UART_BUFFER_FULL)
                     _overflow = true;
             }
+
+            // The driver drops events when the queue is full, an overflow notice
+            // included. Every received byte queues one, so about 90 ms of unserved
+            // traffic is enough and by itself loses no data.
+            if (!saturated || _overflow)
+                return;
+#if CONFIG_UART_ISR_IN_IRAM
+            // The ISR is never held off long enough to overrun the FIFO unless the
+            // ring buffer was full: then the ISR stops emptying it. Only this task
+            // takes bytes out, so the fill level still shows it. One ISR moves up to
+            // a whole FIFO, and that much may have been refused.
+            size_t length = 0;
+            if (uart_get_buffered_data_len(_uart_num, &length) != ESP_OK ||
+                length + UART_HW_FIFO_LEN(_uart_num) >= TPUART_ESPIDF_RX_BUFFER_SIZE)
+                _overflow = true;
+#else
+            // A flash operation can hold off the ISR until the FIFO overruns, with
+            // the ring buffer almost empty: nothing proves the stream intact.
+            _overflow = true;
+#endif
         }
 
         bool EspIdf::available()
         {
+            return pending() > 0;
+        }
+
+        size_t EspIdf::pending()
+        {
             if (!_installed)
             {
-                return false;
+                return 0;
             }
 
             drainEvents();
             size_t length = 0;
             if (uart_get_buffered_data_len(_uart_num, &length) != ESP_OK)
-                return false;
-            return length > 0;
+                return 0;
+            return length;
         }
 
         bool EspIdf::availableForWrite()

@@ -12,6 +12,7 @@ constexpr int UART_STOP_BITS_1 = 1;
 constexpr int UART_HW_FLOWCTRL_DISABLE = 0;
 constexpr int UART_SCLK_DEFAULT = 0;
 constexpr int UART_PIN_NO_CHANGE = -1;
+#define UART_HW_FIFO_LEN(uart_num) 128
 enum { UART_DATA, UART_FIFO_OVF, UART_BUFFER_FULL };
 struct uart_event_t { int type; };
 struct uart_config_t {

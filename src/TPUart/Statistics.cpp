@@ -65,11 +65,13 @@ namespace TPUart
     void Statistics::incrementTxFrames(int increment /* = 1 */)
     {
         _txFrames += increment;
+        _lifetime.txFrames = _lifetime.txFrames + increment;
     }
 
     void Statistics::incrementRxFrames(int increment /* = 1 */)
     {
         _rxFrames += increment;
+        _lifetime.rxFrames = _lifetime.rxFrames + increment;
     }
 
     // void Statistics::incrementRxControlBytes(int increment /* = 1 */)
@@ -80,6 +82,7 @@ namespace TPUart
     void Statistics::incrementRxDiscardedBytes(int increment /* = 1 */)
     {
         _rxDiscardedBytes += increment;
+        _lifetime.rxDiscardedBytes = _lifetime.rxDiscardedBytes + increment;
     }
 
     void Statistics::incrementRxReceivedBytes(int increment /* = 1 */)
@@ -100,6 +103,32 @@ namespace TPUart
     void Statistics::incrementRxUartOverflow(int increment /* = 1 */)
     {
         _rxUartOverflow += increment;
+        _lifetime.rxOverflows = _lifetime.rxOverflows + increment;
+    }
+
+    void Statistics::incrementTxFailed()
+    {
+        _lifetime.txFailed = _lifetime.txFailed + 1;
+    }
+
+    void Statistics::incrementInvalidEvents()
+    {
+        _lifetime.invalidEvents = _lifetime.invalidEvents + 1;
+    }
+
+    void Statistics::incrementRecoveries()
+    {
+        _lifetime.recoveries = _lifetime.recoveries + 1;
+    }
+
+    void Statistics::incrementBcuResets()
+    {
+        _lifetime.bcuResets = _lifetime.bcuResets + 1;
+    }
+
+    const Statistics::Lifetime &Statistics::lifetime() const
+    {
+        return _lifetime;
     }
 
     unsigned int Statistics::getRxRepetitions()

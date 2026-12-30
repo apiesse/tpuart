@@ -21,6 +21,7 @@ struct MockUart {
     int fullThreshold = 120;
     int timeoutSymbols = 10;
     int eventCapacity = 0;
+    size_t ringCapacity = 0;
     int deleteCount = 0;
     int failAt = 0;
     int configStep = 0;
@@ -33,8 +34,15 @@ struct MockUart {
     uint64_t timeoutUs() const { return (11000000ULL * timeoutSymbols + baud - 1) / baud; }
     void flushFifo() {
         if (fifo.empty()) return;
-        ring.insert(ring.end(), fifo.begin(), fifo.end());
+        // As the driver: a full ring buffer refuses the chunk and the bytes are lost
+        // once the FIFO overruns. The notice needs room in the event queue.
+        const bool refused = ring.size() + fifo.size() > ringCapacity;
+        if (!refused) ring.insert(ring.end(), fifo.begin(), fifo.end());
         fifo.clear();
+        if (refused) {
+            if (events.size() < static_cast<size_t>(eventCapacity)) events.push_back({UART_BUFFER_FULL});
+            return;
+        }
         if (events.size() < static_cast<size_t>(eventCapacity))
             events.push_back({UART_DATA});
         largestEventCount = std::max(largestEventCount, events.size());
@@ -63,12 +71,13 @@ int xQueueReceive(QueueHandle_t, void *event, TickType_t) {
     return pdTRUE;
 }
 void xQueueReset(QueueHandle_t) { uart.events.clear(); }
-esp_err_t uart_driver_install(uart_port_t, int, int, int capacity, QueueHandle_t *queue, int) {
+esp_err_t uart_driver_install(uart_port_t, int rxSize, int, int capacity, QueueHandle_t *queue, int) {
     assert(!uart.installed);
     uart.installed = true;
     uart.fullThreshold = 120;
     uart.timeoutSymbols = 10;
     uart.eventCapacity = capacity;
+    uart.ringCapacity = rxSize;
     uart.configStep = 0;
     *queue = &uart;
     return ESP_OK;
@@ -225,11 +234,32 @@ static void checkEventQueueMarginAndErrors() {
     assert(!interface.overflow());
     assert(uart.largestEventCount == 45);
     // Real overflow notifications must still invalidate the stream.
-    uart.events.push_back({UART_FIFO_OVF});
-    assert(interface.overflow());
+    for (const int type : {UART_FIFO_OVF, UART_BUFFER_FULL}) {
+        uart.events.push_back({type});
+        assert(interface.overflow());
+        assert(!interface.overflow());
+    }
+    interface.flush();
+    // 200 ms of unserved traffic fill the event queue but lose no byte.
+    const auto unserved = [&](unsigned bytes) {
+        for (unsigned i = 0; i < bytes; ++i) uart.wire.emplace_back(nowUs + i * 1354, 0xFF);
+        nowUs += bytes * 1354 + 2000;
+    };
+    unserved(150);
+    assert(interface.pending() == 150);
+    assert(uart.largestEventCount == static_cast<size_t>(uart.eventCapacity));
+#if CONFIG_UART_ISR_IN_IRAM
     assert(!interface.overflow());
-    for (int i = 0; i < uart.eventCapacity; ++i) uart.events.push_back({UART_DATA});
+#else
+    // Without the IRAM ISR a FIFO overrun may hide behind the full queue.
     assert(interface.overflow());
+#endif
+    assert(!interface.overflow());
+    // The ring buffer filled up: the notice was dropped with the queue full, the
+    // buffer level still tells.
+    unserved(512);
+    assert(interface.overflow());
+    interface.flush();
     assert(!interface.overflow());
 }
 

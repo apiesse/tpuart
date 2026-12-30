@@ -20,6 +20,7 @@ namespace TPUart
             void begin(int baud) override;
             void end() override;
             bool available() override;
+            size_t pending() override;
             bool availableForWrite() override;
             bool write(char value) override;
             int read() override;

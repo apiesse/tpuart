@@ -6,6 +6,11 @@ namespace TPUart
 {
     const size_t MAX_QUEUE_SIZE = 50;
     const unsigned long MAX_WAIT_TIME = 60000;
+    // The confirmation may have been among the bytes the receiver had to discard. Longer
+    // than a telegram with all its repetitions takes on a loaded bus.
+    const unsigned long MAX_DOUBTFUL_CONFIRM_TIME = 5000;
+    // Of the 4-5 ms between the address of a short telegram and its end.
+    const unsigned long MAX_ACKNOWLEDGE_AGE = 3;
 
     /**
      * @brief Constructs a new Transmitter object.
@@ -58,6 +63,7 @@ namespace TPUart
         if (!frame) return;
         frame->_txResultNext = nullptr;
         frame->_txResultSuccess = success;
+        if (!success) _dll._statistics.incrementTxFailed();
         if (_resultTail) _resultTail->_txResultNext = frame;
         else _resultHead = frame;
         _resultTail = frame;
@@ -73,6 +79,13 @@ namespace TPUart
             _state = TX_IDLE;
         }
         _dll.txUnlock();
+    }
+
+    void Transmitter::receiverRecovered()
+    {
+        if (_state != TX_AWAIT || _confirmDoubtful) return;
+        _confirmDoubtfulSince = millis();
+        _confirmDoubtful = true;
     }
 
     void Transmitter::processResults()
@@ -114,6 +127,7 @@ namespace TPUart
     {
         if (_state != TX_IDLE) return;
         if (_dll._receiver._invalid) return;
+        if (_dll.awaitsReset()) return; // the reset would drop the telegram
         _dll.txLock(true);
         if (_state != TX_IDLE || _queue.empty()) { _dll.txUnlock(); return; }
         _transmitPos = 0;
@@ -133,6 +147,8 @@ namespace TPUart
 
         asm volatile("" ::: "memory");
         resetWatchdogTimer();
+        _lineFreeAt = micros();
+        _confirmDoubtful = false;
         _state = TX_TRANSMIT;
         _dll.txUnlock();
     }
@@ -141,37 +157,20 @@ namespace TPUart
      * @brief Bounds queued, in-progress and unconfirmed transmissions.
      *
      * A missing local confirmation or a stalled transfer resets the BCU after
-     * 60 seconds. A frame held before TX by an invalid receiver gets the same
-     * failure callback rather than remaining queued indefinitely.
+     * 60 seconds. If the receiver lost its synchronization meanwhile, only this
+     * frame fails, much sooner. A frame held before TX by an invalid receiver is
+     * the business of DataLinkLayer::processWatchdog().
      */
     void Transmitter::processWatchdog()
     {
-        if (_state == TX_IDLE)
+        if (_state != TX_AWAIT && _state != TX_TRANSMIT) return;
+        if (_state == TX_AWAIT && _confirmDoubtful &&
+            millis() - _confirmDoubtfulSince >= MAX_DOUBTFUL_CONFIRM_TIME)
         {
-            // An invalid RX stream blocks processQueue() before TX starts. The
-            // normal TX_AWAIT watchdog cannot fire in that state, so fail the
-            // queued frame and reset the BCU after the same bounded interval.
-            _dll.txLock(true);
-            const bool blocked = _dll._receiver._invalid && !_queue.empty();
-            _dll.txUnlock();
-            if (!blocked)
-            {
-                _preTransmitBlocked = false;
-                return;
-            }
-            if (!_preTransmitBlocked)
-            {
-                _preTransmitBlockedSince = millis();
-                _preTransmitBlocked = true;
-                return;
-            }
-            if (millis() - _preTransmitBlockedSince < MAX_WAIT_TIME) return;
-            _dll.printError("Watchdog: queued frame blocked before transmit.");
-            _dll.reset();
+            _dll.printError("Watchdog: confirm lost with discarded bytes.");
+            finalize(false);
             return;
         }
-        _preTransmitBlocked = false;
-        if (_state != TX_AWAIT && _state != TX_TRANSMIT) return;
         // _time could be updated in parallel, so it must be temporarily stored
         const unsigned long time = _time;
         if (millis() - time < MAX_WAIT_TIME) return;
@@ -196,6 +195,11 @@ namespace TPUart
     {
         if (_state != TX_TRANSMIT) return;
         // if (!_awaitResponse) return;
+        // The UART would take the whole frame at once, and an acknowledge written behind
+        // it would leave too late. Keep at most one position/data pair ahead of the line.
+        const unsigned long byteTime = 11000000UL / _dll._baudrate; // 8E1
+        const unsigned long now = micros();
+        if ((long)(_lineFreeAt - now) > (long)byteTime) return;
         if (!_dll.txLock()) return;
         // Double check
         if (_state != TX_TRANSMIT) { _dll.txUnlock(); return; }
@@ -214,10 +218,12 @@ namespace TPUart
 
         // The BCU keeps the offset until it is changed, so resend it only when it changes.
         bool written = true;
+        unsigned int sent = 2;
         if (offset != _transmitOffset)
         {
             written = _dll._interface->write(U_L_DATA_OFFSET_REQ | offset);
             _transmitOffset = offset;
+            ++sent;
         }
 
         if (last) // Last byte (Checksum) - the transmit
@@ -244,6 +250,8 @@ namespace TPUart
         }
 
         _transmitPos++;
+        if ((long)(_lineFreeAt - now) < 0) _lineFreeAt = now;
+        _lineFreeAt += sent * byteTime;
         _dll.txUnlock();
 
         sendCachedAcknowledge();
@@ -320,7 +328,7 @@ namespace TPUart
         }
 
         _state = TX_IDLE;
-        _preTransmitBlocked = false;
+        _cachedAcknowledge = 0;
         resetWatchdogTimer();
         _dll.txUnlock();
     }
@@ -344,6 +352,7 @@ namespace TPUart
         }
         else
         {
+            _cachedAcknowledgeTime = millis();
             _cachedAcknowledge = U_ACK_REQ | acknowledge;
         }
     }
@@ -354,7 +363,8 @@ namespace TPUart
 
         if (_dll.txLock())
         {
-            _dll._interface->write(_cachedAcknowledge);
+            if (millis() - _cachedAcknowledgeTime <= MAX_ACKNOWLEDGE_AGE)
+                _dll._interface->write(_cachedAcknowledge);
             _cachedAcknowledge = 0;
             _dll.txUnlock();
         }

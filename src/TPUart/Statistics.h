@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 
 namespace TPUart
 {
@@ -25,6 +26,20 @@ namespace TPUart
         volatile unsigned int _rxRepetitions;
 
       public:
+        // Since boot, never reset: reset() below runs with every BCU reset. One writer;
+        // aligned 32-bit values, so any task may read them without a lock.
+        struct Lifetime
+        {
+            volatile uint32_t rxFrames = 0;
+            volatile uint32_t txFrames = 0;
+            volatile uint32_t txFailed = 0;
+            volatile uint32_t rxDiscardedBytes = 0;
+            volatile uint32_t rxOverflows = 0;
+            volatile uint32_t invalidEvents = 0;
+            volatile uint32_t recoveries = 0;
+            volatile uint32_t bcuResets = 0; // not requested by the host
+        };
+
         Statistics();
 
         void reset();
@@ -43,6 +58,11 @@ namespace TPUart
         void incrementRxUartOverflow(int increment = 1);
         void incrementTxOverflowFrameBuffer(int increment = 1);
         void incrementTxFrames(int increment = 1);
+        void incrementTxFailed();
+        void incrementInvalidEvents();
+        void incrementRecoveries();
+        void incrementBcuResets();
+        const Lifetime &lifetime() const;
 
         unsigned int getRxRepetitions();
         unsigned int getRxFrameBytes();
@@ -60,6 +80,9 @@ namespace TPUart
         unsigned int getRxOverflowFrameBuffer();
         unsigned int getRxOverflowInterface();
         unsigned int getRxOverflowSearchBuffer();
+
+      private:
+        Lifetime _lifetime;
     };
 
 } // namespace TPUart

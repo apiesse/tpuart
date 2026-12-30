@@ -55,26 +55,32 @@ static void checkBlockedBeforeTransmit()
     dll.process();
     auto &tx = dll.getTransmitter();
 
-    // A persistent RX-invalid state must not leave a queued GO without any
-    // result. It can occur after UART overflow while the bus is otherwise quiet.
-    dll.getReceiver()._invalid = true;
+    // Bytes that never make a telegram and never stop: the queued GO must still get
+    // its result, from the reset that ends the state.
+    uart.rx.push_back(0x42);
+    dll.process();
+    assert(dll.getReceiver()._invalid);
     assert(dll.pushTransmitQueue(frame()));
-    dll.process();
-    assert(results.empty() && tx.queueSize() == 1);
-    now += 1000;
-    dll.process();
-    assert(results.empty());
-    now += 60001;
-    dll.process();
+    const unsigned long start = now;
+    while (results.empty())
+    {
+        assert(now - start < 7000 && tx.queueSize() == 1);
+        uart.rx.push_back(0x42);
+        dll.process();
+    }
+    assert(now - start >= 5000);
     assert(results.size() == 1 && !results[0]);
     assert(tx.queueSize() == 0 && !dll.getReceiver()._invalid);
 
-    // Recovery before the deadline preserves the frame and its normal result.
-    dll.getReceiver()._invalid = true;
-    assert(dll.pushTransmitQueue(frame()));
+    // Once the line falls silent the frame is sent, with its normal result.
+    now += 200; // the reset has been answered
     dll.process();
+    uart.rx.push_back(0x42);
+    dll.process();
+    assert(dll.getReceiver()._invalid);
+    assert(dll.pushTransmitQueue(frame()));
     now += 1000;
-    dll.getReceiver()._invalid = false;
+    dll.process();
     dll.process();
     assert(tx.awaitResponse() && results.size() == 1);
     uart.rx.push_back(0x8b);

@@ -11,11 +11,13 @@ namespace TPUart
     {
         DataLinkLayer &_dll;
         volatile char _cachedAcknowledge;
+        unsigned long _cachedAcknowledgeTime = 0;
         size_t _transmitPos;
         unsigned char _transmitOffset; // NCN5130 keeps the data-index offset until it is changed (DS p.42)
         volatile unsigned long _time;
-        unsigned long _preTransmitBlockedSince = 0;
-        bool _preTransmitBlocked = false;
+        unsigned long _lineFreeAt = 0; // micros(): estimated end of the bytes given to the interface
+        bool _confirmDoubtful = false;
+        unsigned long _confirmDoubtfulSince = 0;
         unsigned long _maxQueueSize;
         volatile TxState _state; // written by finalize() (RX path), read by the main-loop TX path -> matches Receiver::_state
         Frame *_frame = nullptr;
@@ -34,6 +36,7 @@ namespace TPUart
         // Run only from the ordinary processing task, never from UART callbacks.
         void processResults();
         void processWatchdog();
+        void receiverRecovered();
 
         bool pushQueue(Frame *frame);
         size_t queueSize();

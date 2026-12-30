@@ -2,6 +2,17 @@
 #include "TPUart/DataLinkLayer.h"
 #include <stdarg.h>
 
+// Bytes keep coming but none makes a valid telegram: Receiver recovers alone from
+// everything that leaves the line silent for a moment, so this is a real fault.
+#ifndef TPUART_RX_INVALID_TIMEOUT
+#define TPUART_RX_INVALID_TIMEOUT 5000
+#endif
+
+// Recoveries in a row without a single answer from the BCU before it is reset.
+#ifndef TPUART_RX_MAX_RECOVERIES
+#define TPUART_RX_MAX_RECOVERIES 3
+#endif
+
 namespace TPUart
 {
     SystemState &DataLinkLayer::getSystemState()
@@ -30,6 +41,7 @@ namespace TPUart
 
             if (tryInitialize(baudrate))
             {
+                _baudrate = baudrate;
                 setBCUState(BCU_CONNECTED, baudrate);
                 _uReset = true;
                 _bcuState = BCU_CONNECTED;
@@ -66,17 +78,31 @@ namespace TPUart
 
     void DataLinkLayer::reset()
     {
+        resetBcu(false);
+    }
+
+    void DataLinkLayer::resetBcu(bool keepReceived)
+    {
         if (_bcuState == BCU_UNINITIALIZED) return;
         printMessage("Reset BCU");
 
         rxLock(true);
+        if (_receiver._invalid) _statistics.incrementRecoveries();
+        _reconfigure = false;
+        _unansweredRecoveries = 0;
+        _invalidSeen = false;
+        _resetRequested = true;
+        _resetRequestedAt = millis();
         _transmitter.reset();
         _uState = 0;
         _uReset = false;
         _receiver.reset();
         _statistics.reset();
-        _rxFrameBuffer.clear();
-        _rxFrameBufferEntries = 0;
+        if (!keepReceived)
+        {
+            _rxFrameBuffer.clear();
+            _rxFrameBufferEntries = 0;
+        }
         _repetitionFilter.clear();
         _interface->flush();
         _bcuState = BCU_CONNECTED;
@@ -87,6 +113,21 @@ namespace TPUart
         _lastDiscardedBytes = 0;
         _receiver._invalid = false;
         rxUnlock();
+    }
+
+    void DataLinkLayer::restart()
+    {
+        if (_bcuState == BCU_UNINITIALIZED) return;
+
+        while (_interface->available())
+            processReceviedByte();
+        resetBcu(true);
+    }
+
+    // Bounded, the answer may be lost. tryInitialize() allows 50 ms for it.
+    bool DataLinkLayer::awaitsReset() const
+    {
+        return _resetRequested && millis() - _resetRequestedAt < 100;
     }
 
     const char *DataLinkLayer::getBcuStateInfo()
@@ -322,6 +363,7 @@ namespace TPUart
             processReceviedByte();
 
         _receiver.process();
+        processReconfigure();
         _transmitter.processResults();
         _transmitter.processQueue();
 
@@ -332,6 +374,10 @@ namespace TPUart
 #if defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_ESP32)
             vTaskDelay(1);
 #endif
+            // The BCU goes on forwarding the bus while it takes our telegram, and a
+            // group telegram has to be acknowledged before it ends.
+            while (_interface->available())
+                processReceviedByte();
             if (millis() - start > 20) break;
         }
 
@@ -366,7 +412,54 @@ namespace TPUart
     {
         if (_bcuState == BCU_UNINITIALIZED) return;
 
+        if (!_receiver._invalid || isMonitoring())
+        {
+            _invalidSeen = false;
+        }
+        else if (!_invalidSeen)
+        {
+            _invalidSeen = true;
+            _invalidSince = millis();
+        }
+        else if (millis() - _invalidSince >= TPUART_RX_INVALID_TIMEOUT)
+        {
+            printError("Watchdog: no valid data received.");
+            reset();
+            return;
+        }
+
         _transmitter.processWatchdog();
+    }
+
+    void DataLinkLayer::receiverRecovered()
+    {
+        _reconfigure = true;
+        _transmitter.receiverRecovered();
+    }
+
+    /*
+     * A U_RESET_IND among the discarded bytes would leave the BCU without CRC mode and
+     * address, and the host waiting for a CRC that never comes. It cannot be recognized
+     * there, 0x03 is valid telegram data. Every setting is idempotent, so send them again:
+     * the answer brings _modeExtendedCRC in line, whichever way it was wrong. The transmit
+     * queue is kept.
+     */
+    void DataLinkLayer::processReconfigure()
+    {
+        if (!_reconfigure || _uReset || _receiver._invalid) return;
+        if (_transmitter.isTransmitting()) return; // not between the bytes of a telegram
+
+        _reconfigure = false;
+        if (isMonitoring()) return;
+        if (_unansweredRecoveries >= TPUART_RX_MAX_RECOVERIES)
+        {
+            printError("BCU does not answer after %u recoveries.", (unsigned int)_unansweredRecoveries);
+            reset();
+            return;
+        }
+        _unansweredRecoveries++;
+        applyConfiguration();
+        requestState();
     }
 
     void DataLinkLayer::processRequestState()
@@ -385,6 +478,7 @@ namespace TPUart
 
         printMessage("Reset received");
         _uReset = false;
+        _reconfigure = false;
 
         applyConfiguration();
         requestState();
@@ -793,6 +887,7 @@ namespace TPUart
 
     void DataLinkLayer::receivedState(char state)
     {
+        _unansweredRecoveries = 0;
         if (state == U_STATE_IND) return;
 
         // printMessage("U_STATE_IND %02X", state);
@@ -802,16 +897,23 @@ namespace TPUart
     void DataLinkLayer::receivedReset()
     {
         // printMessage("U_RESET_IND");
+        // The answer to the host's own request finds the transmitter already reset, and
+        // what was queued since then has not been sent yet.
+        const bool expected = _resetRequested && !_transmitter.isTransmitting() && !_transmitter.awaitResponse();
+        if (!_resetRequested) _statistics.incrementBcuResets();
+        _resetRequested = false;
+        _unansweredRecoveries = 0;
         _uReset = true;
         _modeExtendedCRC = false;
         _modeAutoAcknowlage = false;
-        _transmitter.reset();
+        if (!expected) _transmitter.reset();
         setBCUState(BCU_CONNECTED);
     }
 
     void DataLinkLayer::receivedConfiguration(char config)
     {
         // printMessage("U_CONFIGURE_IND %02X", value);
+        _unansweredRecoveries = 0;
         _modeAutoAcknowlage = config & AUTO_ACKNOWLEDGE;
         _modeExtendedCRC = config & CRC_CCITT;
     }
